@@ -4,6 +4,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..fit import parse_laps, parse_messages, parse_records, parse_schema, parse_time_in_zones
+from .. import units
 from ..format import normalize
 from ..garmin import GarminAPIError, get_client
 
@@ -92,10 +93,14 @@ def register(mcp):
         limit: int = 20,
         activity_type: str | None = None,
     ) -> Any:
-        """List Garmin activities. Dates are ISO yyyy-mm-dd. activity_type e.g. 'running', 'cycling'.
+        """List Garmin activities, newest first. Dates are ISO yyyy-mm-dd. activity_type e.g. 'running', 'cycling'.
 
-        Returns an array of activity summaries with: activityId, activityName,
-        activityType.typeKey, startTimeLocal, durationSec, activeCalories.
+        With both dates, returns every activity in the range (`limit` is ignored);
+        otherwise the newest `limit` activities.
+
+        Returns {"activities": [...]} where each activity has: activityId,
+        activityName, activityType.typeKey, startTimeLocal, durationMin,
+        activeCalories.
         """
         def go():
             items = _search_activities(start_date, end_date, limit, activity_type)
@@ -112,7 +117,7 @@ def register(mcp):
                     "durationMin": round((it.get("duration") or 0) / 60, 1),
                     "activeCalories": total - bmr,
                 })
-            return normalize(out)
+            return {"activities": normalize(out)}
         return _safe(go)
 
     @mcp.tool()
@@ -124,13 +129,21 @@ def register(mcp):
         """Fetch activity detail. include any of: summary, laps, records,
         records_downsampled, hr_zones, power_zones.
 
+        All values are in US units, and every converted field name carries its
+        unit: miles (`_mi` / `Mi`), feet (`_ft` / `Ft`), inches (`_in` / `In`), mph,
+        vertical speed in ft/min, °F (`_f` / `F`), pounds (`_lb` / `Lb`), fl oz.
+        Pace is per mile: `pace_per_mi` / `*PacePerMi` as "m:ss", and
+        `pace_min_per_mi` as decimal minutes. Fields without a unit suffix are
+        unit-free or already US-standard (bpm, watts, rpm, seconds, kcal, %).
+        Report values in these units; don't convert them back to metric.
+
         Defaults to ['summary', 'laps']. Laps are manually triggered by the athlete,
         so when they're present they encode intentional segments (per-lap pace, HR,
         elevation gain) — always look at them for run structure, pacing, or split
         analysis. Summary alone won't show the shape of the activity.
 
-        Every lap carries `elevation_gain_m` and `elevation_loss_m`: the ascent and
-        descent Garmin's barometric altimeter recorded for that segment, in metres.
+        Every lap carries `elevation_gain_ft` and `elevation_loss_ft`: the ascent and
+        descent Garmin's barometric altimeter recorded for that segment, in feet.
         Report these whenever elevation, vert, or climbing is relevant, and treat
         them as the authoritative figures — do NOT recompute vert by summing
         altitude deltas from the record stream, which double-counts sensor noise the
@@ -141,16 +154,19 @@ def register(mcp):
         elevation profile, GPS track, or sub-lap HR/pace dynamics. Use 'records'
         (full resolution, one point per second) only when downsampled isn't enough.
 
-        Also accepts "messages:<fit_message_name>" to dump a raw FIT message type
-        verbatim (e.g. "messages:unknown_216" to inspect a message fitparse doesn't
-        recognize by name, such as ClimbPro data) — add ":<every>" to downsample it,
-        e.g. "messages:record:10".
+        Each lap's `timestamp` is its end time and `start_time` its start.
+
+        Also accepts "messages:<fit_message_name>" to dump any FIT message type
+        with all its fields (converted to US units like everything else), e.g.
+        "messages:unknown_216" to inspect a message fitparse doesn't recognize by
+        name, such as ClimbPro data — add ":<every>" to downsample it, e.g.
+        "messages:record:10".
         """
         include = include or ["summary", "laps"]
         def go():
             out: dict[str, Any] = {}
             if "summary" in include:
-                out["summary"] = normalize(_activity_detail(activity_id))
+                out["summary"] = units.garmin_json(normalize(_activity_detail(activity_id)))
             if "laps" in include:
                 out["laps"] = normalize(parse_laps(activity_id))
             if "records" in include:
@@ -210,7 +226,7 @@ def register(mcp):
         zone_carb_fractions is provided and the activity is aerobic, also
         returns carbKcal, carbG, fatKcal, fatG. Strength activities and the
         interval path (no zone_carb_fractions) return only durationMin and
-        activeCalories.
+        activeCalories. Macros are in grams and kcal, as on US nutrition labels.
         """
         if zone_carb_fractions is not None:
             if len(zone_carb_fractions) != 6:

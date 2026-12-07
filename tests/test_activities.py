@@ -37,7 +37,7 @@ def test_date_range_pages_through_every_activity(register):
         start = params["start"]
         return [summary(i) for i in range(start, min(start + params["limit"], 150))]
     t = register(route)
-    out = t.tools["list_activities"]("2026-10-01", "2026-12-06", activity_type="running")
+    out = t.tools["list_activities"]("2026-10-01", "2026-12-06", activity_type="running")["activities"]
     assert [a["activityId"] for a in out] == list(range(150))
     assert out[0] == {"activityId": 0, "activityName": "a0", "activityType": {"typeKey": "running"},
                       "startTimeLocal": "2026-12-06 09:38:08", "durationMin": 10.0, "activeCalories": 400.0}
@@ -47,7 +47,7 @@ def test_date_range_pages_through_every_activity(register):
 
 def test_without_dates_returns_newest_limit(register):
     t = register(lambda path, params: [summary(i) for i in range(params["limit"])])
-    assert len(t.tools["list_activities"](limit=5)) == 5
+    assert len(t.tools["list_activities"](limit=5)["activities"]) == 5
     assert t.fake.calls == [(SEARCH, {"start": 0, "limit": 5})]
 
 
@@ -89,3 +89,11 @@ def test_get_activity_parses_zones_once_for_both(register):
 def test_submit_mfa_is_gone(register):
     t = register(lambda path, params: None)
     assert "submit_mfa" not in t.tools
+
+
+def test_single_activity_is_still_wrapped(register):
+    # A bare list makes MCP emit one content block per item, so a one-activity
+    # result looked like a lone object to clients.
+    t = register(lambda path, params: [summary(7)])
+    out = t.tools["list_activities"](limit=1)
+    assert list(out) == ["activities"] and len(out["activities"]) == 1

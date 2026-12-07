@@ -9,17 +9,20 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
+from .. import units
 from ..format import normalize
 from ..garmin import GarminAPIError, get_client
 
 _WINDOW_DAYS = 28
 
-# Body-composition fields as returned before the Personal API migration. Weight,
-# boneMass and muscleMass are grams; bodyFat and bodyWater are percentages.
+# Body-composition fields. Garmin reports weight, boneMass and muscleMass in grams;
+# they're returned in pounds as weightLb / boneMassLb / muscleMassLb. bodyFat and
+# bodyWater are percentages; the rest are unit-free ratings.
 _WEIGHT_FIELDS = (
     "weight", "bmi", "bodyFat", "bodyWater", "boneMass", "muscleMass",
     "physiqueRating", "visceralFat", "metabolicAge",
 )
+_GRAM_FIELDS = {"weight": "weightLb", "boneMass": "boneMassLb", "muscleMass": "muscleMassLb"}
 
 
 def _safe(fn):
@@ -91,11 +94,15 @@ def _weight_day(summary: dict | None) -> dict | None:
     for field in _WEIGHT_FIELDS:
         vals = [e[field] for e in entries if e.get(field) is not None]
         if not vals:
-            out[field] = None
+            value = None
         elif len(vals) == 1:
-            out[field] = vals[0]
+            value = vals[0]
         else:
-            out[field] = round(sum(vals) / len(vals), 1)
+            value = round(sum(vals) / len(vals), 1)
+        if field in _GRAM_FIELDS:
+            out[_GRAM_FIELDS[field]] = units.grams_to_lb(value)
+        else:
+            out[field] = value
     return out
 
 
@@ -124,8 +131,9 @@ def register(mcp):
 
         Per day: `rhr` is resting heart rate in bpm; `hrv` is Garmin's overnight HRV
         summary (ms; lastNightAvg, weeklyAvg, baseline, status); `weight` is body
-        composition (weight, boneMass, muscleMass in grams; bodyFat, bodyWater in %),
-        averaged if there were several weigh-ins. Each is null when Garmin has no data.
+        composition in US units (weightLb, boneMassLb, muscleMassLb in pounds;
+        bodyFat, bodyWater in %), averaged if there were several weigh-ins. Each is
+        null when Garmin has no data.
         """
         def go():
             days = _date_range(start, end)

@@ -53,8 +53,8 @@ def test_daily_metrics_shape(tools):
         "rhr": 39,
         "hrv": HRV,
         "weight": {
-            "weight": 84760.0, "bmi": 25.3, "bodyFat": 17.8, "bodyWater": 60.0, "boneMass": 5269,
-            "muscleMass": 33549, "physiqueRating": None, "visceralFat": None, "metabolicAge": None,
+            "weightLb": 186.9, "bmi": 25.3, "bodyFat": 17.8, "bodyWater": 60.0, "boneMassLb": 11.6,
+            "muscleMassLb": 74.0, "physiqueRating": None, "visceralFat": None, "metabolicAge": None,
         },
     }
     assert out["days"][1] == {"date": "2026-12-04", "rhr": None, "hrv": None, "weight": None}
@@ -87,7 +87,8 @@ def test_several_weigh_ins_are_averaged():
     a = {**WEIGH_IN, "weight": 85000.0, "bodyFat": 18.0}
     b = {**WEIGH_IN, "weight": 85500.0, "bodyFat": None}
     out = daily._weight_day({"summaryDate": "2026-12-03", "latestWeight": b, "allWeightMetrics": [a, b]})
-    assert out["weight"] == 85250.0
+    assert out["weightLb"] == 187.9  # mean of 85000 g and 85500 g
+    assert "weight" not in out
     assert out["bodyFat"] == 18.0  # only one non-null reading
 
 
