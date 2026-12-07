@@ -7,7 +7,7 @@ set -euo pipefail
 PROJECT="${PROJECT:-garmin-mcp-494916}"
 REGION="${REGION:-us-central1}"
 SERVICE="${SERVICE:-garmin-mcp}"
-BUCKET="${BUCKET:-${PROJECT}-garmin-session}"
+BUCKET="${BUCKET:-${PROJECT}-garmin-session}"  # holds the MCP OAuth token store
 SA="${SA:-garmin-mcp-runtime}"
 SA_EMAIL="${SA}@${PROJECT}.iam.gserviceaccount.com"
 SERVER_URL="${SERVER_URL:-https://garmin.antonjackson.com}"
@@ -18,7 +18,8 @@ Usage: $0 <command>
 
 Commands:
   setup    One-time: enable APIs, create bucket, service account, secrets
-  secrets  Create/update Garmin email/password + MCP auth token secrets
+  secrets  Create/update the Garmin Personal API key + MCP auth/OAuth secrets
+  api-key  Rotate only the Garmin Personal API key (new secret version)
   deploy   Build + deploy to Cloud Run (idempotent)
 EOF
 }
@@ -43,14 +44,11 @@ case "$cmd" in
     ;;
 
   secrets)
-    read -rp "Garmin email: " email
-    read -rsp "Garmin password: " password; echo
+    read -rsp "Garmin Personal API key: " api_key; echo
     token="$(openssl rand -hex 32)"
     oauth_secret="$(openssl rand -hex 32)"
-    printf '%s' "$email"    | gcloud secrets create garmin-email    --data-file=- 2>/dev/null \
-      || printf '%s' "$email"    | gcloud secrets versions add garmin-email    --data-file=-
-    printf '%s' "$password" | gcloud secrets create garmin-password --data-file=- 2>/dev/null \
-      || printf '%s' "$password" | gcloud secrets versions add garmin-password --data-file=-
+    printf '%s' "$api_key" | gcloud secrets create garmin-personal-api-key --data-file=- 2>/dev/null \
+      || printf '%s' "$api_key" | gcloud secrets versions add garmin-personal-api-key --data-file=-
     printf '%s' "$token"    | gcloud secrets create mcp-auth-token  --data-file=- 2>/dev/null \
       || printf '%s' "$token"    | gcloud secrets versions add mcp-auth-token  --data-file=-
     printf '%s' "$oauth_secret" | gcloud secrets create oauth-client-secret --data-file=- 2>/dev/null \
@@ -61,6 +59,15 @@ case "$cmd" in
     echo
     echo "OAUTH_CLIENT_SECRET (claude.ai web — registered with the client):"
     echo "$oauth_secret"
+    ;;
+
+  api-key)
+    # Garmin keys expire (30 days to 1 year). Create a new one at
+    # https://connect.garmin.com/app/settings/personalApiToken first; running
+    # instances pick up the new version on their next cold start.
+    read -rsp "Garmin Personal API key: " api_key; echo
+    printf '%s' "$api_key" | gcloud secrets create garmin-personal-api-key --project="$PROJECT" --data-file=- 2>/dev/null \
+      || printf '%s' "$api_key" | gcloud secrets versions add garmin-personal-api-key --project="$PROJECT" --data-file=-
     ;;
 
   deploy)
@@ -75,8 +82,8 @@ case "$cmd" in
       --concurrency=10 \
       --memory=512Mi \
       --timeout=3600 \
-      --set-env-vars="GARMIN_SESSION_BUCKET=${BUCKET},GARMIN_SESSION_DIR=/tmp/garminconnect,SERVER_URL=${SERVER_URL},OAUTH_CLIENT_ID=garmin-mcp" \
-      --set-secrets="GARMIN_EMAIL=garmin-email:latest,GARMIN_PASSWORD=garmin-password:latest,MCP_AUTH_TOKEN=mcp-auth-token:latest,OAUTH_CLIENT_SECRET=oauth-client-secret:latest"
+      --set-env-vars="GARMIN_SESSION_BUCKET=${BUCKET},SERVER_URL=${SERVER_URL},OAUTH_CLIENT_ID=garmin-mcp" \
+      --set-secrets="GARMIN_PERSONAL_API_KEY=garmin-personal-api-key:latest,MCP_AUTH_TOKEN=mcp-auth-token:latest,OAUTH_CLIENT_SECRET=oauth-client-secret:latest"
     ;;
 
   *)

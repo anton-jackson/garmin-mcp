@@ -3,19 +3,29 @@ from __future__ import annotations
 
 import io
 import zipfile
+from functools import lru_cache
 from typing import Any
 
 from fitparse import FitFile
 
-from .garmin import get_client
+from .garmin import GarminAPIError, get_client
 
 
 def _download_fit_bytes(activity_id: int | str) -> bytes:
-    client = get_client()
-    raw = client.download_activity(activity_id, dl_fmt=client.ActivityDownloadFormat.ORIGINAL)
-    # Garmin returns a zip containing the .FIT.
+    return _cached_fit_bytes(int(activity_id))
+
+
+# One get_activity call can parse the same file several times (laps, records, zones,
+# raw messages), and the Personal API's rate limit is undocumented — so keep the last
+# few original files in memory rather than re-downloading them.
+@lru_cache(maxsize=8)
+def _cached_fit_bytes(activity_id: int) -> bytes:
+    raw = get_client().get_bytes(f"/download-service/files/activity/{activity_id}")
+    # Garmin returns a zip containing the original .FIT.
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
-        fit_name = next(n for n in zf.namelist() if n.lower().endswith(".fit"))
+        fit_name = next((n for n in zf.namelist() if n.lower().endswith(".fit")), None)
+        if fit_name is None:
+            raise GarminAPIError(f"activity {activity_id}'s original file is not a .FIT ({zf.namelist()})")
         return zf.read(fit_name)
 
 
@@ -102,3 +112,59 @@ def parse_messages(activity_id: int | str, message_type: str, every: int = 1) ->
             continue
         out.append(_record_to_dict(msg))
     return out
+
+
+# ── time in zone ─────────────────────────────────────────────────────────────
+#
+# The Personal API has no hrTimeInZones/powerTimeInZones endpoint, but those endpoints
+# just echo the device's own FIT `time_in_zone` message (global message 216) for the
+# session — verified to match Garmin's values exactly. fitparse 1.2.0's profile
+# predates that message, so it surfaces as "unknown_216" and we read fields by number.
+_TIME_IN_ZONE_MESSAGE = "unknown_216"
+_REFERENCE_MESG, _REF_SESSION = 0, 18  # reference_mesg: 18 = session, 19 = lap
+_HR_TIME, _HR_BOUNDS = 2, 6            # time_in_hr_zone (ms), hr_zone_high_boundary (bpm)
+_POWER_TIME, _POWER_BOUNDS = 5, 9      # time_in_power_zone (ms), power_zone_high_boundary (W)
+
+
+def zones_from_time_in_zone(messages: list[dict[int, Any]], time_field: int, bounds_field: int) -> list[dict[str, Any]]:
+    """Build Garmin-shaped zone rows from session-level time_in_zone field dicts.
+
+    ``time[0]`` is time below zone 1 and ``time[n]`` is zone n. ``bounds[n]`` is zone
+    n's upper boundary, so zone n's lower boundary is ``bounds[n - 1]``; a list of
+    k+1 boundaries describes zones 1..k. Multi-session activities are summed.
+    Returns [] when the device recorded nothing for this metric (e.g. no power zones).
+    """
+    totals: list[float] | None = None
+    lows: list[Any] = []
+    for msg in messages:
+        if msg.get(_REFERENCE_MESG) != _REF_SESSION:
+            continue
+        times, bounds = msg.get(time_field), msg.get(bounds_field)
+        if not isinstance(times, tuple) or not isinstance(bounds, tuple):
+            continue
+        bounds = [b for b in bounds if b is not None]
+        if len(bounds) < 2 or all(t is None for t in times):
+            continue
+        n = len(bounds) - 1
+        secs = [(times[i] or 0) / 1000 if i < len(times) else 0.0 for i in range(1, n + 1)]
+        if totals is None:
+            totals, lows = secs, bounds[:n]
+        else:
+            totals = [a + b for a, b in zip(totals, secs)]
+    if totals is None:
+        return []
+    return [
+        {"zoneNumber": i + 1, "secsInZone": round(totals[i], 3), "zoneLowBoundary": lows[i]}
+        for i in range(len(totals))
+    ]
+
+
+def parse_time_in_zones(activity_id: int | str) -> dict[str, list[dict[str, Any]]]:
+    """Session time-in-zone for HR and power, shaped like Garmin's old endpoints:
+    ``[{"zoneNumber", "secsInZone", "zoneLowBoundary"}, ...]``."""
+    fit = FitFile(_download_fit_bytes(activity_id))
+    messages = [{f.def_num: f.raw_value for f in m.fields} for m in fit.get_messages(_TIME_IN_ZONE_MESSAGE)]
+    return {
+        "hr": zones_from_time_in_zone(messages, _HR_TIME, _HR_BOUNDS),
+        "power": zones_from_time_in_zone(messages, _POWER_TIME, _POWER_BOUNDS),
+    }

@@ -1,88 +1,149 @@
-"""Daily wellness summaries: resting HR, HRV, weight, and calories burned."""
+"""Daily wellness summaries: resting HR, HRV, weight, and calories burned.
+
+Each metric comes from one Personal API date-range endpoint, fetched in windows of
+at most _WINDOW_DAYS (the tightest documented range cap is 28 days), so a query
+costs a few requests rather than several per day.
+"""
 from __future__ import annotations
 
 from datetime import date, timedelta
 from typing import Any
 
-from garminconnect import GarminConnectConnectionError
-
 from ..format import normalize
-from ..garmin import NeedsMFA, get_client
+from ..garmin import GarminAPIError, get_client
+
+_WINDOW_DAYS = 28
+
+# Body-composition fields as returned before the Personal API migration. Weight,
+# boneMass and muscleMass are grams; bodyFat and bodyWater are percentages.
+_WEIGHT_FIELDS = (
+    "weight", "bmi", "bodyFat", "bodyWater", "boneMass", "muscleMass",
+    "physiqueRating", "visceralFat", "metabolicAge",
+)
 
 
 def _safe(fn):
     try:
         return fn()
-    except NeedsMFA:
-        return {"needs_mfa": True}
+    except GarminAPIError as exc:
+        return {"error": str(exc)}
 
 
-def _hrv_summary(payload):
-    if not isinstance(payload, dict):
+def _date_range(start: str, end: str | None) -> list[str]:
+    d0 = date.fromisoformat(start)
+    d1 = date.fromisoformat(end) if end else d0
+    return [(d0 + timedelta(days=i)).isoformat() for i in range((d1 - d0).days + 1)]
+
+
+def _windows(days: list[str]):
+    for i in range(0, len(days), _WINDOW_DAYS):
+        chunk = days[i:i + _WINDOW_DAYS]
+        yield chunk[0], chunk[-1]
+
+
+def _daily_summaries(client, days: list[str]) -> dict[str, dict]:
+    """usersummary v2 day records keyed by calendarDate."""
+    out: dict[str, dict] = {}
+    for a, b in _windows(days):
+        payload = client.get_json("/usersummary-service/v2/dailysummaries", {"startDate": a, "endDate": b})
+        rows = payload.get("data") if isinstance(payload, dict) else payload
+        for row in rows or []:
+            if isinstance(row, dict) and row.get("calendarDate"):
+                out[row["calendarDate"]] = row
+    return out
+
+
+def _hrv_summaries(client, days: list[str]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for a, b in _windows(days):
+        payload = client.get_json(f"/hrv-service/hrv/daily/{a}/{b}") or {}
+        for row in payload.get("hrvSummaries") or []:
+            if isinstance(row, dict) and row.get("calendarDate"):
+                out[row["calendarDate"]] = row
+    return out
+
+
+def _weight_summaries(client, days: list[str]) -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for a, b in _windows(days):
+        payload = client.get_json(f"/weight-service/weight/range/{a}/{b}", {"includeAll": "true"}) or {}
+        for row in payload.get("dailyWeightSummaries") or []:
+            if isinstance(row, dict) and row.get("summaryDate"):
+                out[row["summaryDate"]] = row
+    return out
+
+
+def _rhr(summary: dict | None) -> Any:
+    hr = (summary or {}).get("heartRate")
+    return hr.get("restingValue") if isinstance(hr, dict) else None
+
+
+def _weight_day(summary: dict | None) -> dict | None:
+    """One day's body composition: the weigh-in itself, or the mean of several."""
+    if not isinstance(summary, dict):
         return None
-    return normalize(payload.get("hrvSummary"))
-
-
-def _weight_summary(payload):
-    if not isinstance(payload, dict):
+    entries = [e for e in summary.get("allWeightMetrics") or [] if isinstance(e, dict)]
+    if not entries and isinstance(summary.get("latestWeight"), dict):
+        entries = [summary["latestWeight"]]
+    if not entries:
         return None
-    avg = payload.get("totalAverage")
-    if not isinstance(avg, dict) or not avg:
-        return None
-    return normalize(avg)
+    out: dict[str, Any] = {}
+    for field in _WEIGHT_FIELDS:
+        vals = [e[field] for e in entries if e.get(field) is not None]
+        if not vals:
+            out[field] = None
+        elif len(vals) == 1:
+            out[field] = vals[0]
+        else:
+            out[field] = round(sum(vals) / len(vals), 1)
+    return out
 
 
-def _user_summary(client, ds):
-    # get_user_summary raises (rather than returning empty) when Garmin has no
-    # summary for the day, e.g. a future date. Don't let that sink the other metrics.
-    try:
-        return client.get_user_summary(ds)
-    except GarminConnectConnectionError:
-        return None
-
-
-def _calorie_summary(payload):
+def _calories(summary: dict | None) -> dict | None:
     """Daily calorie burn as shown in the Garmin app: total = resting + active.
 
-    `active` is Garmin's activeKilocalories, which already covers both all-day
-    movement and recorded activities. `resting` is bmrKilocalories.
+    `active` already covers both all-day movement and recorded activities.
     """
-    if not isinstance(payload, dict):
+    cal = (summary or {}).get("calories")
+    if not isinstance(cal, dict):
         return None
     out = {
-        "total": payload.get("totalKilocalories"),
-        "active": payload.get("activeKilocalories"),
-        "resting": payload.get("bmrKilocalories"),
+        "total": cal.get("burnedTotal"),
+        "active": cal.get("burnedActive"),
+        "resting": cal.get("burnedResting"),
     }
     if all(v is None for v in out.values()):
         return None
     return out
 
 
-def _date_range(start: str, end: str | None):
-    d0 = date.fromisoformat(start)
-    d1 = date.fromisoformat(end) if end else d0
-    cur = d0
-    while cur <= d1:
-        yield cur.isoformat()
-        cur += timedelta(days=1)
-
-
 def register(mcp):
     @mcp.tool()
     def get_daily_metrics(start: str, end: str | None = None) -> dict[str, Any]:
-        """Resting HR, HRV, and weight summaries for a day or inclusive date range (yyyy-mm-dd). Omit `end` for a single day."""
+        """Resting HR, HRV, and weight summaries for a day or inclusive date range (yyyy-mm-dd). Omit `end` for a single day.
+
+        Per day: `rhr` is resting heart rate in bpm; `hrv` is Garmin's overnight HRV
+        summary (ms; lastNightAvg, weeklyAvg, baseline, status); `weight` is body
+        composition (weight, boneMass, muscleMass in grams; bodyFat, bodyWater in %),
+        averaged if there were several weigh-ins. Each is null when Garmin has no data.
+        """
         def go():
+            days = _date_range(start, end)
+            if not days:
+                return {"days": []}
             client = get_client()
-            days = []
-            for ds in _date_range(start, end):
-                days.append({
+            summaries = _daily_summaries(client, days)
+            hrv = _hrv_summaries(client, days)
+            weight = _weight_summaries(client, days)
+            return {"days": [
+                {
                     "date": ds,
-                    "rhr": normalize(client.get_rhr_day(ds)),
-                    "hrv": _hrv_summary(client.get_hrv_data(ds)),
-                    "weight": _weight_summary(client.get_body_composition(ds)),
-                })
-            return {"days": days}
+                    "rhr": _rhr(summaries.get(ds)),
+                    "hrv": normalize(hrv.get(ds)),
+                    "weight": _weight_day(weight.get(ds)),
+                }
+                for ds in days
+            ]}
         return _safe(go)
 
     @mcp.tool()
@@ -95,10 +156,9 @@ def register(mcp):
         full-day projection. `calories` is null for days with no Garmin summary.
         """
         def go():
-            client = get_client()
-            days = [
-                {"date": ds, "calories": _calorie_summary(_user_summary(client, ds))}
-                for ds in _date_range(start, end)
-            ]
-            return {"days": days}
+            days = _date_range(start, end)
+            if not days:
+                return {"days": []}
+            summaries = _daily_summaries(get_client(), days)
+            return {"days": [{"date": ds, "calories": _calories(summaries.get(ds))} for ds in days]}
         return _safe(go)
