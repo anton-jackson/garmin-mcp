@@ -143,15 +143,15 @@ def register(mcp):
             summaries = _daily_summaries(client, days)
             hrv = _hrv_summaries(client, days)
             weight = _weight_summaries(client, days)
-            return {"days": [
+            return normalize({"days": [
                 {
                     "date": ds,
                     "rhr": _rhr(summaries.get(ds)),
-                    "hrv": normalize(hrv.get(ds)),
+                    "hrv": hrv.get(ds),
                     "weight": _weight_day(weight.get(ds)),
                 }
                 for ds in days
-            ]}
+            ]})
         return _safe(go)
 
     @mcp.tool()

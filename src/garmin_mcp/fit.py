@@ -35,12 +35,60 @@ def _cached_fit_bytes(activity_id: int) -> bytes:
         return zf.read(fit_name)
 
 
-def _record_to_dict(msg) -> dict[str, Any]:
-    """One FIT message as a dict, converted to US units (unit-suffixed names)."""
-    out = {}
+def _fields(msg) -> dict[str, tuple[Any, str | None]]:
+    """name -> (value, units) for a FIT message, never letting an empty duplicate
+    clobber a real value.
+
+    fitparse emits some fields twice in one message — e.g. lap/session
+    `enhanced_avg_speed` once with the device's value and again as an empty native
+    field. Taking the last occurrence made every lap and session speed look null
+    (seen in 13 of 14 activity types audited).
+    """
+    out: dict[str, tuple[Any, str | None]] = {}
     for f in msg:
-        name, value, _ = units.fit_field(f.name, f.value, f.units)
+        if f.name in out and _is_empty(f.value):
+            continue
+        out[f.name] = (f.value, f.units)
+    return out
+
+
+def _is_empty(value: Any) -> bool:
+    return value is None or (isinstance(value, (list, tuple)) and all(v is None for v in value))
+
+
+def _fix_end_time(raw: dict[str, Any], out: dict[str, Any]) -> None:
+    """Make `timestamp` the message's end time: start_time + its duration.
+
+    FIT defines a lap/session/set timestamp as its end, but Garmin's exported files
+    write the summary messages up front and stamp every lap, the session and every
+    strength set with the activity start (seen in all 14 activity types audited), so
+    they'd all show the same time. start_time and the duration are reliable, so
+    derive the end from them.
+    """
+    start = raw.get("start_time")
+    dur = raw.get("total_elapsed_time")
+    if dur is None:
+        dur = raw.get("duration")  # strength `set` messages
+    if "timestamp" in out and isinstance(start, datetime) and isinstance(dur, (int, float)):
+        out["timestamp"] = start + timedelta(seconds=round(dur))
+
+
+def _record_to_dict(msg, *, compact: bool = False, keep: frozenset[str] = frozenset()) -> dict[str, Any]:
+    """One FIT message as a dict in US units (unit-suffixed names), with a real end time.
+
+    compact=True drops empty fields and fitparse's undecoded `unknown_*` fields
+    (meaningless raw numbers) except those named in `keep` — laps and records are
+    mostly nulls otherwise. Raw `messages:` dumps stay complete.
+    """
+    fields = _fields(msg)
+    raw = {name: value for name, (value, _) in fields.items()}
+    out = {}
+    for fname, (fvalue, funits) in fields.items():
+        if compact and fname not in keep and (_is_empty(fvalue) or fname.startswith("unknown_")):
+            continue
+        name, value, _ = units.fit_field(fname, fvalue, funits)
         out[name] = value
+    _fix_end_time(raw, out)
     return out
 
 
@@ -59,36 +107,28 @@ def parse_schema(activity_id: int | str) -> dict[str, Any]:
     return {"messages": schema}
 
 
-def parse_records(activity_id: int | str, every: int = 1) -> list[dict[str, Any]]:
+def downsample_step(n: int, every: int, max_points: int | None) -> int:
+    """Keep every `every`-th point, widened so at most `max_points` come back."""
+    every = max(1, every)
+    if max_points and n > every * max_points:
+        every = -(-n // max_points)  # ceil
+    return every
+
+
+def parse_records(activity_id: int | str, every: int = 1, max_points: int | None = None) -> tuple[list[dict[str, Any]], int]:
+    """Record stream (compact, US units) and the sampling step actually used."""
     fit = FitFile(_download_fit_bytes(activity_id))
-    out = []
-    for i, msg in enumerate(fit.get_messages("record")):
-        if i % every != 0:
-            continue
-        out.append(_record_to_dict(msg))
-    return out
-
-
-def _lap_end_time(raw: dict[str, Any], lap: dict[str, Any]) -> None:
-    """Make `timestamp` the lap's end time: start_time + total_elapsed_time.
-
-    FIT defines a lap's timestamp as its end, but some Garmin files stamp every
-    lap (and the session) with the activity start, so each lap would show the
-    same time. start_time and total_elapsed_time are reliable in those files, so
-    derive the end from them.
-    """
-    start, elapsed = raw.get("start_time"), raw.get("total_elapsed_time")
-    if isinstance(start, datetime) and isinstance(elapsed, (int, float)):
-        lap["timestamp"] = start + timedelta(seconds=round(elapsed))
+    msgs = list(fit.get_messages("record"))
+    step = downsample_step(len(msgs), every, max_points)
+    return [_record_to_dict(m, compact=True) for m in msgs[::step]], step
 
 
 def _lap_speed_and_pace(raw: dict[str, Any], lap: dict[str, Any]) -> None:
     """Always give a lap its average speed (mph) and pace per mile.
 
-    Some re-encoded Garmin downloads leave every speed field null on the lap
-    message (avg_speed, max_speed, and even the enhanced_* variants) while still
-    carrying total_distance and total_timer_time; derive speed from those so
-    callers never have to compute it themselves.
+    Uses the device's own lap speed; if a lap has none (some files leave every
+    speed field empty), derive it from total_distance / total_timer_time so callers
+    never have to compute it themselves.
     """
     mps = raw.get("enhanced_avg_speed") or raw.get("avg_speed")
     if not mps:
@@ -116,10 +156,12 @@ def _lap_elevation(raw: dict[str, Any], lap: dict[str, Any]) -> None:
     lap["elevation_loss_ft"] = units.m_to_ft(raw.get("total_descent"))
 
 
+_LAP_ALWAYS = frozenset({"start_time", "timestamp", "total_elapsed_time", "total_timer_time", "total_distance"})
+
+
 def lap_to_dict(msg) -> dict[str, Any]:
-    raw = {f.name: f.value for f in msg}  # SI values, for the derived fields
-    lap = _record_to_dict(msg)
-    _lap_end_time(raw, lap)
+    raw = {name: value for name, (value, _) in _fields(msg).items()}  # SI, for derived fields
+    lap = _record_to_dict(msg, compact=True, keep=_LAP_ALWAYS)
     _lap_speed_and_pace(raw, lap)
     _lap_elevation(raw, lap)
     return lap
@@ -131,14 +173,10 @@ def parse_laps(activity_id: int | str) -> list[dict[str, Any]]:
 
 
 def parse_messages(activity_id: int | str, message_type: str, every: int = 1) -> list[dict[str, Any]]:
-    """Dump any FIT message type, including ones fitparse can't name (e.g. "unknown_216")."""
+    """Dump any FIT message type with all its fields, including ones fitparse can't
+    name (e.g. "unknown_216")."""
     fit = FitFile(_download_fit_bytes(activity_id))
-    out = []
-    for i, msg in enumerate(fit.get_messages(message_type)):
-        if i % every != 0:
-            continue
-        out.append(_record_to_dict(msg))
-    return out
+    return [_record_to_dict(m) for m in list(fit.get_messages(message_type))[::max(1, every)]]
 
 
 # ── time in zone ─────────────────────────────────────────────────────────────

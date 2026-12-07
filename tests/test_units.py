@@ -22,6 +22,7 @@ from garmin_mcp.fit import lap_to_dict
     ("weight", 80, "kg", ("weight_lb", 176.4, "lb")),
     ("altitude", None, "m", ("altitude_ft", None, "ft")),
     ("hr_samples", (100.0, None), "m", ("hr_samples_ft", [328.1, None], "ft")),
+    ("position_lat", 568552563, "semicircles", ("position_lat_deg", 47.655525, "degrees")),
     ("heart_rate", 150, "bpm", ("heart_rate", 150, "bpm")),
     ("total_timer_time", 480.0, "s", ("total_timer_time", 480.0, "s")),
     ("unknown_7", 3, None, ("unknown_7", 3, None)),

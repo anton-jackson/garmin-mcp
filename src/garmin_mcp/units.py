@@ -86,7 +86,13 @@ _FIT_MILE_FIELDS = {
 }
 
 
+_SEMICIRCLE_TO_DEG = 180 / 2**31
+_DEG = ("deg", lambda v: v * _SEMICIRCLE_TO_DEG, 6, "degrees")
+
+
 def _fit_rule(name: str, units: str | None) -> Rule | None:
+    if units == "semicircles":  # FIT's raw GPS encoding → decimal degrees
+        return _DEG
     if units == "m":
         return _MI if name in _FIT_MILE_FIELDS else _FT
     if units == "m/s":
