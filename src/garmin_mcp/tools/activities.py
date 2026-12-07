@@ -9,6 +9,9 @@ from ..format import normalize
 from ..garmin import GarminAPIError, get_client
 
 _SEARCH = "/activitylist-service/activities/search/activities"
+# A 4-hour ride at every=10 was ~1,400 points / ~800k characters — far past what a
+# model can take in. Downsampled records widen the step to stay under this.
+_MAX_DOWNSAMPLED_POINTS = 300
 _PAGE_SIZE = 100
 
 
@@ -150,11 +153,18 @@ def register(mcp):
         device already filtered out. A null means the activity had no altimeter data
         (treadmill, indoor); 0 means genuinely flat.
 
-        Add 'records_downsampled' (uses `every`, default 10) when you need the
-        elevation profile, GPS track, or sub-lap HR/pace dynamics. Use 'records'
-        (full resolution, one point per second) only when downsampled isn't enough.
+        Add 'records_downsampled' (every `every`-th point, default 10, widened so at
+        most 300 points come back; `records_every` reports the step used) when you
+        need the elevation profile, GPS track, or sub-lap HR/pace dynamics. Use
+        'records' (full resolution, roughly one point per second — very large for
+        long activities) only when downsampled isn't enough. Positions are decimal
+        degrees (`position_lat_deg` / `position_long_deg`).
 
-        Each lap's `timestamp` is its end time and `start_time` its start.
+        Laps and records omit empty fields and undecoded `unknown_*` fields, except
+        the lap elevation keys, which are always present.
+
+        Each lap's `timestamp` is its end time and `start_time` its start. Strength
+        activities have no laps; their structure is in "messages:set".
 
         Also accepts "messages:<fit_message_name>" to dump any FIT message type
         with all its fields (converted to US units like everything else), e.g.
@@ -170,9 +180,12 @@ def register(mcp):
             if "laps" in include:
                 out["laps"] = normalize(parse_laps(activity_id))
             if "records" in include:
-                out["records"] = normalize(parse_records(activity_id, every=1))
+                records, _ = parse_records(activity_id, every=1)
+                out["records"] = normalize(records)
             if "records_downsampled" in include:
-                out["records"] = normalize(parse_records(activity_id, every=every))
+                records, step = parse_records(activity_id, every=every, max_points=_MAX_DOWNSAMPLED_POINTS)
+                out["records"] = normalize(records)
+                out["records_every"] = step
             if "hr_zones" in include or "power_zones" in include:
                 zones = parse_time_in_zones(activity_id)
                 if "hr_zones" in include:
