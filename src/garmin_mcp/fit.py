@@ -1,13 +1,19 @@
-"""Download and parse .FIT files for a Garmin activity."""
+"""Download and parse .FIT files for a Garmin activity.
+
+FIT values are SI; every dict returned here is converted to US units with
+unit-suffixed field names (see units.py).
+"""
 from __future__ import annotations
 
 import io
 import zipfile
+from datetime import datetime, timedelta
 from functools import lru_cache
 from typing import Any
 
 from fitparse import FitFile
 
+from . import units
 from .garmin import GarminAPIError, get_client
 
 
@@ -30,9 +36,11 @@ def _cached_fit_bytes(activity_id: int) -> bytes:
 
 
 def _record_to_dict(msg) -> dict[str, Any]:
+    """One FIT message as a dict, converted to US units (unit-suffixed names)."""
     out = {}
     for f in msg:
-        out[f.name] = f.value
+        name, value, _ = units.fit_field(f.name, f.value, f.units)
+        out[name] = value
     return out
 
 
@@ -45,8 +53,9 @@ def parse_schema(activity_id: int | str) -> dict[str, Any]:
         if mtype not in schema:
             schema[mtype] = {}
         for f in msg:
-            if f.name not in schema[mtype]:
-                schema[mtype][f.name] = {"units": f.units}
+            name, _, unit = units.fit_field(f.name, None, f.units)
+            if name not in schema[mtype]:
+                schema[mtype][name] = {"units": unit}
     return {"messages": schema}
 
 
@@ -60,31 +69,41 @@ def parse_records(activity_id: int | str, every: int = 1) -> list[dict[str, Any]
     return out
 
 
-def _derive_lap_pace(lap: dict[str, Any]) -> dict[str, Any]:
-    """Fill in speed/pace when Garmin's FIT omits them from the lap summary.
+def _lap_end_time(raw: dict[str, Any], lap: dict[str, Any]) -> None:
+    """Make `timestamp` the lap's end time: start_time + total_elapsed_time.
+
+    FIT defines a lap's timestamp as its end, but some Garmin files stamp every
+    lap (and the session) with the activity start, so each lap would show the
+    same time. start_time and total_elapsed_time are reliable in those files, so
+    derive the end from them.
+    """
+    start, elapsed = raw.get("start_time"), raw.get("total_elapsed_time")
+    if isinstance(start, datetime) and isinstance(elapsed, (int, float)):
+        lap["timestamp"] = start + timedelta(seconds=round(elapsed))
+
+
+def _lap_speed_and_pace(raw: dict[str, Any], lap: dict[str, Any]) -> None:
+    """Always give a lap its average speed (mph) and pace per mile.
 
     Some re-encoded Garmin downloads leave every speed field null on the lap
     message (avg_speed, max_speed, and even the enhanced_* variants) while still
-    carrying total_distance and total_timer_time. Derive speed/pace from those so
+    carrying total_distance and total_timer_time; derive speed from those so
     callers never have to compute it themselves.
     """
-    has_speed = any(
-        lap.get(k) is not None
-        for k in ("avg_speed", "enhanced_avg_speed")
-    )
-    dist = lap.get("total_distance")
-    time = lap.get("total_timer_time") or lap.get("total_elapsed_time")
-    if has_speed or not dist or not time:
-        return lap
-    mps = dist / time
-    lap["avg_speed_mps"] = round(mps, 3)
-    lap["pace_min_per_km"] = round((1000 / mps) / 60, 3)
-    lap["pace_min_per_mi"] = round((1609.34 / mps) / 60, 3)
-    return lap
+    mps = raw.get("enhanced_avg_speed") or raw.get("avg_speed")
+    if not mps:
+        dist = raw.get("total_distance")
+        secs = raw.get("total_timer_time") or raw.get("total_elapsed_time")
+        if not dist or not secs:
+            return
+        mps = dist / secs
+        lap["avg_speed_mph"] = units.mps_to_mph(mps)
+    lap["pace_min_per_mi"] = units.pace_min_per_mi(mps)
+    lap["pace_per_mi"] = units.pace_per_mi(mps)
 
 
-def _lap_elevation(lap: dict[str, Any]) -> dict[str, Any]:
-    """Surface Garmin's own per-lap ascent/descent under a stable, always-present key.
+def _lap_elevation(raw: dict[str, Any], lap: dict[str, Any]) -> None:
+    """Surface Garmin's own per-lap ascent/descent (feet) under stable, always-present keys.
 
     total_ascent/total_descent come off the device's barometric altimeter and are
     already spike-filtered by Garmin, so they're passed through untouched — never
@@ -93,14 +112,22 @@ def _lap_elevation(lap: dict[str, Any]) -> dict[str, Any]:
     the FIT fields entirely; emit null there so the key is still present and callers
     can tell "no altimeter data" from a genuinely flat 0.
     """
-    lap["elevation_gain_m"] = lap.get("total_ascent")
-    lap["elevation_loss_m"] = lap.get("total_descent")
+    lap["elevation_gain_ft"] = units.m_to_ft(raw.get("total_ascent"))
+    lap["elevation_loss_ft"] = units.m_to_ft(raw.get("total_descent"))
+
+
+def lap_to_dict(msg) -> dict[str, Any]:
+    raw = {f.name: f.value for f in msg}  # SI values, for the derived fields
+    lap = _record_to_dict(msg)
+    _lap_end_time(raw, lap)
+    _lap_speed_and_pace(raw, lap)
+    _lap_elevation(raw, lap)
     return lap
 
 
 def parse_laps(activity_id: int | str) -> list[dict[str, Any]]:
     fit = FitFile(_download_fit_bytes(activity_id))
-    return [_lap_elevation(_derive_lap_pace(_record_to_dict(m))) for m in fit.get_messages("lap")]
+    return [lap_to_dict(m) for m in fit.get_messages("lap")]
 
 
 def parse_messages(activity_id: int | str, message_type: str, every: int = 1) -> list[dict[str, Any]]:
