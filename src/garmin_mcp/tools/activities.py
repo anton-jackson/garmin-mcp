@@ -3,16 +3,49 @@ from __future__ import annotations
 
 from typing import Any
 
-from ..fit import parse_laps, parse_messages, parse_records, parse_schema
+from ..fit import parse_laps, parse_messages, parse_records, parse_schema, parse_time_in_zones
 from ..format import normalize
-from ..garmin import NeedsMFA, get_client, submit_mfa as _submit_mfa
+from ..garmin import GarminAPIError, get_client
+
+_SEARCH = "/activitylist-service/activities/search/activities"
+_PAGE_SIZE = 100
 
 
 def _safe(fn, *a, **kw):
     try:
         return fn(*a, **kw)
-    except NeedsMFA:
-        return {"needs_mfa": True}
+    except GarminAPIError as exc:
+        return {"error": str(exc)}
+
+
+def _activity_detail(activity_id: int) -> dict:
+    return get_client().get_json(f"/activity-service/activity/{int(activity_id)}") or {}
+
+
+def _search_activities(
+    start_date: str | None,
+    end_date: str | None,
+    limit: int,
+    activity_type: str | None,
+) -> list[dict]:
+    """Newest-first activity summaries. With both dates, returns every activity in the
+    range (paging through results, `limit` ignored); otherwise the newest `limit`."""
+    client = get_client()
+    params: dict[str, Any] = {}
+    if start_date:
+        params["startDate"] = start_date
+    if end_date:
+        params["endDate"] = end_date
+    if activity_type:
+        params["activityType"] = activity_type
+    if not (start_date and end_date):
+        return client.get_json(_SEARCH, {**params, "start": 0, "limit": limit}) or []
+    items: list[dict] = []
+    while True:
+        page = client.get_json(_SEARCH, {**params, "start": len(items), "limit": _PAGE_SIZE}) or []
+        items.extend(page)
+        if len(page) < _PAGE_SIZE:
+            return items
 
 
 def _active_calories(obj: Any) -> Any:
@@ -65,11 +98,7 @@ def register(mcp):
         activityType.typeKey, startTimeLocal, durationSec, activeCalories.
         """
         def go():
-            client = get_client()
-            if start_date and end_date:
-                items = client.get_activities_by_date(start_date, end_date, activity_type or "")
-            else:
-                items = client.get_activities(0, limit)
+            items = _search_activities(start_date, end_date, limit, activity_type)
             out = []
             for it in items or []:
                 total = it.get("calories") or 0
@@ -120,19 +149,20 @@ def register(mcp):
         include = include or ["summary", "laps"]
         def go():
             out: dict[str, Any] = {}
-            client = get_client()
             if "summary" in include:
-                out["summary"] = normalize(client.get_activity(activity_id))
+                out["summary"] = normalize(_activity_detail(activity_id))
             if "laps" in include:
                 out["laps"] = normalize(parse_laps(activity_id))
             if "records" in include:
                 out["records"] = normalize(parse_records(activity_id, every=1))
             if "records_downsampled" in include:
                 out["records"] = normalize(parse_records(activity_id, every=every))
-            if "hr_zones" in include:
-                out["hr_zones"] = normalize(client.get_activity_hr_in_timezones(activity_id))
-            if "power_zones" in include:
-                out["power_zones"] = normalize(client.get_activity_power_in_timezones(activity_id))
+            if "hr_zones" in include or "power_zones" in include:
+                zones = parse_time_in_zones(activity_id)
+                if "hr_zones" in include:
+                    out["hr_zones"] = zones["hr"]
+                if "power_zones" in include:
+                    out["power_zones"] = zones["power"]
             for item in include:
                 if not item.startswith("messages:"):
                     continue
@@ -173,7 +203,8 @@ def register(mcp):
 
         Time weights use total activity duration as denominator so sub-Z1 time
         gets its own RER attribution rather than being redistributed across
-        Z1..Z5. Time-in-zone for Z1..Z5 is binned by Garmin.
+        Z1..Z5. Time-in-zone for Z1..Z5 is binned by the Garmin device (the
+        same figures Garmin Connect shows).
 
         Returns: durationMin and activeCalories always. When
         zone_carb_fractions is provided and the activity is aerobic, also
@@ -188,8 +219,7 @@ def register(mcp):
                 return {"error": "each zone_carb_fractions entry must be between 0.0 and 1.0"}
 
         def go():
-            client = get_client()
-            detail = client.get_activity(activity_id) or {}
+            detail = _activity_detail(activity_id)
 
             activity_type = _detail_activity_type(detail)
             total_kcal = _detail_field(detail, "calories") or 0
@@ -203,7 +233,10 @@ def register(mcp):
                     "activeCalories": active_kcal,
                 })
 
-            zones = client.get_activity_hr_in_timezones(activity_id) or []
+            zones = parse_time_in_zones(activity_id)["hr"]
+            if not zones:
+                # Without this, every second would silently land in the below-Z1 bin.
+                return {"error": "this activity's FIT file has no HR time-in-zone data"}
 
             zone_secs_total = sum((z.get("secsInZone") or 0) for z in zones)
             denom = max(duration_sec, zone_secs_total)
@@ -233,8 +266,3 @@ def register(mcp):
                 "fatG": round(fat_kcal / 9, 1),
             })
         return _safe(go)
-
-    @mcp.tool()
-    def submit_mfa(code: str) -> dict[str, Any]:
-        """Provide an MFA code if a prior call returned needs_mfa."""
-        return {"ok": _submit_mfa(code)}
